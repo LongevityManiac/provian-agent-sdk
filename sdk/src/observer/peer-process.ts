@@ -1,0 +1,164 @@
+import { ProgramWitnessRegistry } from './program-witness';
+/** Socket owners are identified by the OS executable and runtime script operand.
+ * Only the client process names the program; ancestors and request contents cannot.
+ */
+
+import * as fs from 'fs';
+import { sharedProcessTable, type ProcessTable } from './process-table';
+import { windowsArgv } from './windows-argv';
+
+export interface PeerProcessEntry {
+  readonly pid: number;
+  /** The full command line (argv joined by spaces) — a path with a space in it is not quoted. */
+  readonly args: string;
+  readonly argv?: readonly string[];
+  /**
+   * The executable's path as the OS reports it (darwin `ps -o comm=`, linux `/proc/<pid>/exe`,
+   * win32 ExecutablePath), whole — spaces and all, and unchanged when a process overwrites its argv
+   * with a title (`process.title`).
+   */
+  readonly exe?: string;
+}
+
+/** The client process first, then its ancestors (nearest first); only the first names the sender. */
+export type PeerProcessChain = readonly PeerProcessEntry[];
+
+/** Resolve the process owning the loopback client socket `clientPort` → `serverPort`. */
+export type PeerLookup = (clientPort: number, serverPort: number) => Promise<PeerProcessChain | null>;
+
+/** How long one lookup may take before the connection counts as unattributed. */
+export const PEER_LOOKUP_TIMEOUT_MS = 3_000;
+
+/** Parse `/proc/net/tcp` (or tcp6): the inode of the ESTABLISHED socket local `clientPort` → remote `serverPort`. */
+export function parseProcNetTcpInode(text: string, clientPort: number, serverPort: number): number | null {
+  const hex = (n: number): string => n.toString(16).toUpperCase().padStart(4, '0');
+  // Loopback only: 127.0.0.1 (tcp), and ::1 or ::ffff:127.0.0.1 (tcp6), as /proc writes them.
+  const loopback = new Set(['0100007F', '00000000000000000000000001000000', '0000000000000000FFFF00000100007F']);
+  for (const line of text.split('\n').slice(1)) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 10) continue;
+    const [laddr, local] = (f[1] ?? '').split(':');
+    const [raddr, remote] = (f[2] ?? '').split(':');
+    if (!loopback.has((laddr ?? '').toUpperCase()) || !loopback.has((raddr ?? '').toUpperCase())) continue;
+    if (local === hex(clientPort) && remote === hex(serverPort) && f[3] === '01') {
+      const inode = Number(f[9]);
+      return Number.isFinite(inode) && inode > 0 ? inode : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * macOS and Windows: the observer's shared process table (one long-lived reader) names the
+ * connection's owner and its command line, so nothing is started per connection.
+ */
+export async function tableLookup(
+  table: ProcessTable | null,
+  platform: NodeJS.Platform,
+  clientPort: number,
+  serverPort: number,
+): Promise<PeerProcessChain | null> {
+  if (!table) return null;
+  const pid = await table.owner(clientPort, serverPort);
+  if (pid === null || pid === process.pid) return null;
+  // The owner has just connected: a table read before it started would not list it.
+  const snap = await table.read();
+  const row = snap?.rows.find((r) => r.pid === pid);
+  if (!row) return null;
+  if (platform === 'win32') {
+    const args = (row.cmdline ?? '').trim();
+    // A Windows command line is split as Windows splits it: backslashes in its paths are not escapes.
+    return args.length > 0 ? [{ pid, args, argv: windowsArgv(args), ...(row.path ? { exe: row.path } : {}) }] : null;
+  }
+  const args = row.argv.join(' ').trim();
+  if (args.length === 0) return null;
+  // The command's own words, exactly; `exe` as `ps -o comm=` shows it.
+  return [{ pid, args, argv: [...row.argv], ...(row.comm ? { exe: row.comm } : {}) }];
+}
+
+function linuxProcRow(pid: number): { args: string; argv: string[]; exe?: string } | null {
+  let argv: string[];
+  try {
+    argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter((s) => s.length > 0);
+  } catch {
+    return null;
+  }
+  let exe: string | undefined;
+  try { exe = fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ''); } catch { exe = undefined; }
+  return { args:argv.join(' '), argv, ...(exe ? { exe } : {}) };
+}
+
+async function linuxLookup(clientPort: number, serverPort: number): Promise<PeerProcessChain | null> {
+  let inode: number | null = null;
+  for (const f of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    try { inode = parseProcNetTcpInode(fs.readFileSync(f, 'utf8'), clientPort, serverPort); } catch { inode = null; }
+    if (inode !== null) break;
+  }
+  if (inode === null) return null;
+  const target = `socket:[${inode}]`;
+  let owner: number | null = null;
+  let pids: string[] = [];
+  try { pids = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)); } catch { return null; }
+  for (const p of pids) {
+    const pid = Number(p);
+    if (pid === process.pid) continue;
+    let fds: string[] = [];
+    try { fds = fs.readdirSync(`/proc/${p}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      try { if (fs.readlinkSync(`/proc/${p}/fd/${fd}`) === target) { owner = pid; break; } } catch { /* raced */ }
+    }
+    if (owner !== null) break;
+  }
+  if (owner === null) return null;
+  const row = linuxProcRow(owner);
+  return row && row.args.length > 0 ? [{ pid: owner, ...row }] : null;
+}
+
+/** The platform's lookup (darwin, linux, win32), else one that names no sender. */
+export function defaultPeerLookup(platform: NodeJS.Platform = process.platform): PeerLookup {
+  if (platform === 'linux') return linuxLookup;
+  if (platform === 'darwin' || platform === 'win32') {
+    return (clientPort, serverPort) => tableLookup(sharedProcessTable(platform), platform, clientPort, serverPort);
+  }
+  return async () => null;
+}
+
+interface SocketLike { readonly remotePort?: number; readonly localPort?: number }
+
+/**
+ * Attribute connections, once per socket (a keep-alive connection is looked up once). Never
+ * throws; a lookup that fails or outlasts PEER_LOOKUP_TIMEOUT_MS is null.
+ */
+export class PeerAttributor {
+  /** Per connection, the process that opened it (looked up once; an unknown result is not kept). */
+  private readonly cache = new WeakMap<object, Promise<PeerProcessChain | null>>();
+  private readonly lookup: PeerLookup;
+  private readonly identifyProgram?: (p: PeerProcessEntry) => string | null;
+  constructor(opts: { readonly lookup?: PeerLookup; readonly identifyProgram?: (p: PeerProcessEntry) => string | null } = {}) {
+    const registry = new ProgramWitnessRegistry();
+    this.identifyProgram = opts.identifyProgram ?? (p => registry.identify(p));
+    this.lookup = opts.lookup ?? defaultPeerLookup();
+  }
+
+  attribute(socket: SocketLike): Promise<string | null> {
+    let chain = this.cache.get(socket);
+    if (!chain) {
+      const client = socket.remotePort;
+      const server = socket.localPort;
+      const p: Promise<PeerProcessChain | null> = typeof client !== 'number' || typeof server !== 'number'
+        ? Promise.resolve(null)
+        : new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(null), PEER_LOOKUP_TIMEOUT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+          this.lookup(client, server)
+            .then((c) => { clearTimeout(timer); resolve(c && c.length > 0 ? c : null); })
+            .catch(() => { clearTimeout(timer); resolve(null); });
+        });
+      // Unknown is never remembered: the connection's next request looks it up again.
+      chain = p.then((c) => { if (c === null) this.cache.delete(socket); return c; });
+      this.cache.set(socket, chain);
+    }
+    return chain.then(c => c?.[0] ? this.identifyProgram!(c[0]) : null);
+  }
+
+}
