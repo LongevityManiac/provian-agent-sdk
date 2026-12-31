@@ -27,7 +27,7 @@ vi.mock('./protocol-transaction', async (orig) => {
   };
 });
 
-import { sendTransaction, recoverEvmTransaction } from './evm-signer';
+import { sendTransaction, recoverEvmTransaction, hasNamedTransaction } from './evm-signer';
 
 const PK = `0x${'42'.repeat(32)}` as `0x${string}`;
 const wallet = { privateKeyHex: PK, address: privateKeyToAccount(PK).address };
@@ -128,4 +128,18 @@ it('resumed/recovered Base transaction signed earlier is still re-checked before
   });
   expect(f.pointerChecks).toBe(3);
   expect(f.sent).toHaveLength(1);
+});
+
+it('a name counts as signed only once its bytes exist', async () => {
+  const nonceJournalStore = memoryStore();
+  const opts = { transport: fakeTransport(), nonceJournalStore, allowUnlistedTarget: true };
+  const send = () => sendTransaction(wallet, { ...opts, ...FEES, gas: 50_000n, to: target, data: call, chain: 'base', operationId: 'step-0' } as never);
+  const signed = () => hasNamedTransaction(wallet.address, 'base', 'step-0', { nonceJournalStore });
+  expect(await signed()).toBe(false);
+  // Named, and stopped before anything was signed.
+  f.failNextPointerCheck = true;
+  await expect(send()).rejects.toThrow('protocol_contract_retired');
+  expect(await signed()).toBe(false);
+  await send();
+  expect(await signed()).toBe(true);
 });

@@ -1,3 +1,9 @@
+## 1.31.0
+
+Provian is a validator in the ERC-8004 Validation Registry on Base. `institutions.askValidator` asks one yes-or-no question about your own record and puts Provian's answer in the registry: 100 for yes, 0 for no. `verifyValidationAnswer` checks any published answer, free, with no account. An installed agent has both as `ask-validator` and `check-validation`.
+
+`respondToChallenge` takes `share`: `share: []` reveals only Standing and the answers the challenge asked for. `parsePredicateExpression` reads a question written as `work.witnessed>=10000`. `burnOperationId` names a burn, so calling again with the same name returns that burn instead of sending another. The Validation Registry is on the default Base contract list.
+
 ## 1.30.3
 
 New registrations default to `network-constitution-2026-12-30`. The revised charter keeps federation optional. Earlier registrations retain the version recorded at creation.

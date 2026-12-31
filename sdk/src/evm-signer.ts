@@ -557,6 +557,19 @@ export async function recoverEvmTransaction(wallet: EvmWallet, chain: SupportedC
   }
   return { operationId, hash: attempt.hash, chain, chainId: CHAIN_IDS[chain], to: tx.to!, value: tx.value.toString(), data: tx.data };
 }
+/** Was a transaction ever signed under this name here? Reads only the journal. */
+export async function hasNamedTransaction(address: string, chain: SupportedChain, operationId: string, opts: Pick<SignerOpts, 'nonceJournalStore'> = {}): Promise<boolean> {
+  const store = opts.nonceJournalStore ?? fileNonceStore();
+  const key = `${CHAIN_IDS[chain]}_${address.toLowerCase()}`;
+  let doc: Awaited<ReturnType<typeof readChainOperation>>;
+  try { doc = await readChainOperation(store, key, operationId); } catch (error) {
+    if (error instanceof Error && error.message === 'chain_operation_not_found') return false;
+    throw error;
+  }
+  if (doc.attempts.length > 0) return true;
+  // Signed, and stopped before the operation's own record was written.
+  return (await listRecoverableEvmTransactions(address, chain, { nonceJournalStore: store })).some((t) => t.operationId === operationId);
+}
 /** Inspect local recovery identities after a process restart; no key or RPC is needed. */
 export async function listRecoverableEvmTransactions(address: string, chain: SupportedChain, opts: Pick<SignerOpts, 'nonceJournalStore'> = {}): Promise<{
   operationId: string; hash: string; nonce: number; to: string; value: string; data: string;

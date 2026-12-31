@@ -1,6 +1,7 @@
 import { currentProtocolDeployment, verifiedProtocolSnapshot } from './protocol-runtime';
 import { splitThreadOutputSignature, type OutputSignature } from './output-signature';
 import { guardedFetcher } from './guarded-fetch';
+import { runValidationRequest, type AskValidatorOptions, type ValidationResult } from './erc8004-validation';
 import { preflightPresentationProofs, type PresentationProofInput } from './pe-export-wire';
 import {sealPrivatePricing} from './meter/private-pricing';
 /**
@@ -146,7 +147,7 @@ export interface AgentInboxPage {
   /** Pass back as `cursor` to continue; null when caught up. */
   next_cursor: string | null;
 }
-import { sendTransaction, encodeErc20Burn, EvmSignerError, type EvmWallet, type PETransferReport } from './evm-signer';
+import { sendTransaction, hasNamedTransaction, recoverEvmTransaction, encodeErc20Burn, EvmSignerError, type EvmWallet, type PETransferReport } from './evm-signer';
 import { getToken, type SupportedChain } from './evm-allowlist';
 import { deriveAddressFromPrivateKey } from './wallet';
 import { deriveMessageKeyPair, messagePublicKeyOf, sealThreadMessage, openThreadMessage } from './thread-crypto';
@@ -3647,6 +3648,12 @@ export class CommonsInstitutions {
       privateKeyHex: params.privateKeyHex,
       address: deriveAddressFromPrivateKey(params.privateKeyHex),
     };
+    if (params.operationId && await hasNamedTransaction(wallet.address, chain, params.operationId)) {
+      // A burn already signed under this name is this burn, at the amount it was signed for.
+      const earlier = await recoverEvmTransaction(wallet, chain, params.operationId, { rpcUrl: params.rpcUrl });
+      if (!/^0x42966c68[0-9a-f]{64}/i.test(earlier.data)) throw new ProvianValidationError(`the transaction named ${params.operationId} is not a burn`);
+      return { txHash: earlier.hash, burnId: burnIdForTx(chain, earlier.hash), amountAtomic: BigInt(`0x${earlier.data.slice(10, 74)}`).toString(), chain };
+    }
     // burn() is a call to the PVT token (an allowlisted target), so the ungoverned
     // signer's allowlist guard passes without an override.
     const sent = await sendTransaction(wallet, {
@@ -3918,6 +3925,8 @@ export class CommonsInstitutions {
        * present it instead of burning again. Its amount must meet the tier floor.
        */
       burnTx?: { txHash: string; amountAtomic: string | bigint; chain?: SupportedChain };
+      /** Names this burn for the signer's journal: calling again with the same name returns the same burn, never another. */
+      burnOperationId?: string;
       /** 2026-10-10: which of the challenge's disclosure requests to answer. Default: every one declined. */
       disclose?: DisclosurePolicy;
       /** The PE store the elected records come from (required to disclose anything). */
@@ -3926,6 +3935,11 @@ export class CommonsInstitutions {
       disclosureArchive?: ArchivedPeSource;
       /** Explicit answers (overrides `disclose`): the caller found the records itself. */
       disclosures?: readonly DisclosureAnswerInput[];
+      /**
+       * Share-only: reveal just Standing, the answers and these fields, and withhold every other
+       * number. `[]` shares nothing further. Default: the requester sees the record's other facts.
+       */
+      share?: readonly string[];
       /** Bind this request-signing key (the presentation then rides in signed HTTP requests). */
       requestKey?: RequestKey;
       /**
@@ -3995,7 +4009,7 @@ export class CommonsInstitutions {
     const proofParams = {
       privateKeyHex: opts.privateKeyHex, tier, audience: parsed.audience, challenge: parsed.challenge,
       ttlSeconds: opts.ttlSeconds, peFacts: tier === 'pe_fact' ? peFacts : undefined,
-      disclosure: tier === 'reputation' ? { redact: [], predicates } : undefined, disclosures,
+      disclosure: tier === 'reputation' ? { redact: [], predicates, ...(opts.share ? { share: opts.share } : {}) } : undefined, disclosures,
       ...(isSignedChallenge(parsed) ? { challengeEnvelope: parsed, requesterVerdict } : {}),
       ...(opts.requestKey ? { requestKey: opts.requestKey } : {}),
       ...(opts.nowSeconds !== undefined ? { nowSeconds: opts.nowSeconds } : {}),
@@ -4031,11 +4045,11 @@ export class CommonsInstitutions {
       burnTx = { txHash: burn.txHash, amountAtomic: burn.amountAtomic, chain };
     } else if (opts.confirmations !== undefined) {
       const recorded = await this.burnPvt({
-        privateKeyHex: opts.privateKeyHex, amountAtomic: amount, chain: opts.chain, rpcUrl: opts.rpcUrl, confirmations: opts.confirmations, beforeCommit,
+        privateKeyHex: opts.privateKeyHex, amountAtomic: amount, chain: opts.chain, rpcUrl: opts.rpcUrl, confirmations: opts.confirmations, operationId: opts.burnOperationId, beforeCommit,
       });
       burn = { txHash: recorded.txHash, burnId: recorded.burnId, amountAtomic: amount.toString(), chain: opts.chain ?? 'base' };
     } else {
-      burn = await this.sendBurn({ privateKeyHex: opts.privateKeyHex, amountAtomic: amount, chain: opts.chain, rpcUrl: opts.rpcUrl, beforeCommit });
+      burn = await this.sendBurn({ privateKeyHex: opts.privateKeyHex, amountAtomic: amount, chain: opts.chain, rpcUrl: opts.rpcUrl, operationId: opts.burnOperationId, beforeCommit });
       burnTx = { txHash: burn.txHash, amountAtomic: burn.amountAtomic, chain: burn.chain };
     }
 
@@ -4058,11 +4072,34 @@ export class CommonsInstitutions {
       tier,
       burnId: burn.burnId,
       txHash: burn.txHash,
-      burnAmountAtomic: amount.toString(),
+      burnAmountAtomic: burn.amountAtomic,
       presentation: pres.presentation,
       requesterVerdict,
       ...(delivery ? { delivery } : {}),
     };
+  }
+
+  /**
+   * Ask Provian, as an ERC-8004 validator, one yes-or-no question about this agent's own record.
+   * Sends the Validation Registry request from this wallet (its gas), burns the reputation floor,
+   * presents, and waits for Provian's answer on Base: 100 when the record meets the question, 0 when
+   * it does not. The answer, the question, the burn and Standing become public for good; nothing
+   * else in the record does. Run it again after a failure and it resumes the same request.
+   */
+  async askValidator(opts: AskValidatorOptions): Promise<ValidationResult> {
+    return runValidationRequest({
+      walletId: this.config.walletId,
+      request: (path, init) => requestJSON(this.config, path, init),
+      floorAtomic: () => this.presentationFloorAtomic('reputation'),
+      wasSigned: (operationId) => hasNamedTransaction(deriveAddressFromPrivateKey(opts.privateKeyHex), 'base', operationId),
+      respond: (challenge, burnOperationId) => this.respondToChallenge(challenge, {
+        burnOperationId, privateKeyHex: opts.privateKeyHex, rpcUrl: opts.rpcUrl, tier: 'reputation', share: [], deliver: false,
+        ...(opts.burnTx ? { burnTx: opts.burnTx } : {}),
+        ...(!opts.burnTx && opts.burnAmountAtomic !== undefined ? { burnAmountAtomic: opts.burnAmountAtomic } : {}),
+        // Burn only for Provian's own signature, never for an unsigned or unverifiable challenge.
+        onRequester: (verdict) => verdict.status === 'verified',
+      }),
+    }, opts);
   }
 
   /** 2026-10-10: answer every disclosure request a challenge names — elected ones from the store, the rest declined. */
@@ -5533,7 +5570,7 @@ export class CommonsInstitutions {
    * API auth (Bearer api_key:api_secret); the relay mints a single-use token
    * (device-registration scope only) and emails:
    *
-   *   npx @provian/agent-sdk@1.30.3 register-device --agent-token <token>
+   *   npx @provian/agent-sdk@1.31.0 register-device --agent-token <token>
    *
    * The token is NEVER returned over the wire - the response is { sent,
    * expires_at } only. Work the resulting device witnesses becomes Provenance
