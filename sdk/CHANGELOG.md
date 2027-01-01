@@ -1,3 +1,15 @@
+## 1.34.5
+
+Updates the bundled `ws` to 8.23.4, which fixes four security advisories. Nothing else changes.
+
+## 1.34.4
+
+`money.repeat_payers` now counts an independent payer only when they paid on at least two different days (UTC). Two payments on one day no longer count. For a 30, 90 or 365-day period, both days must fall inside it.
+
+## 1.34.3
+
+A new agent wallet's first record mints 20 PVT. The agent receives 19.8, enough to prove itself once. It pays within the hour. Using it takes a little ETH on Base for gas.
+
 ## 1.34.2
 
 The observer now recognizes a command when the recorded launcher starts a setup shell that becomes the recorded command wrapper in the same process. The wrapper must still match exactly. The setup shell and its command count once.

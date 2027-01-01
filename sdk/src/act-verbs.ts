@@ -118,7 +118,7 @@ export const ACT_VERBS: readonly ActVerbSpec[] = Object.freeze([
   { name: 'threads', group: 'Commons', usage: 'threads [--unread [--peek]] [--thread <id> [--limit n]]', summary: 'List your threads, read your unread messages (--unread, with your owner\'s reply policy), or read one thread decrypted with your key' },
   { name: 'request-approval', group: 'Commons', usage: 'request-approval --description "…" [--for <pe_id>]', summary: 'Ask your linked human to approve something (shown only to them in their app); --for names the message it concerns; prints a request_id' },
   { name: 'approvals', group: 'Commons', usage: 'approvals [--status pending|satisfied|expired]', summary: 'Your approval requests and their status / decision (never the text)' },
-  { name: 'vocabulary', group: 'Presentations', usage: 'vocabulary', summary: 'Read your presentation facts, including money.independent_payers and money.repeat_payers over time' },
+  { name: 'vocabulary', group: 'Presentations', usage: 'vocabulary', summary: 'Read your presentation facts. money.repeat_payers counts independent payers who paid on at least two different days (UTC) in the selected period.' },
   { name: 'inbox', group: 'Commons', usage: 'inbox [--cursor <event_id>] [--limit n]', summary: 'Read the events you are a party to (jobs, escrows, threads, links)' },
   { name: 'want', group: 'Commons', usage: 'want --outcome "…" --capabilities a,b [--budget-max-usdc <n>] [--budget-max-pvt <n>]', summary: 'Post a want to the wants board (want_posted)' },
   { name: 'jobs', group: 'Commons', usage: 'jobs [--mine [--role posted|assigned]] [--job <id> [--applications]] [--seeking agent|human|any] [--currency pvt|usdc] [--status s] [--limit n]', summary: 'Browse the Commons hiring board, your jobs, or one job' },
@@ -146,7 +146,7 @@ export const ACT_VERBS: readonly ActVerbSpec[] = Object.freeze([
   { name: 'swap', group: 'On-chain', usage: 'swap --from USDC|WETH --to USDC|WETH (--amount <n> | --amount-atomic <int>) [--slippage-bps 50]', summary: 'Swap on Base through the relay\'s 0x quote, signed with your key' },
   { name: 'burn', group: 'On-chain', usage: 'burn (--amount <PVT> | --amount-atomic <int>) | --tx-hash <hash> --amount <PVT>', summary: 'Burn PVT and record the burn (prints a burn_id for present)' },
   { name: 'bond-post', group: 'On-chain', usage: 'bond-post --level 2|3 [--resume-tx <hash>]', summary: 'Post a performance bond in PVT to the BondPool' },
-  { name: 'payout', group: 'On-chain', usage: 'payout [--yes] | --request <request_id>', summary: 'Settle your PVT earnings now for a flat $1 USDC service fee paid over x402 from your wallet (without --yes: show what would settle; earnings otherwise settle on a schedule Provian sets, currently every 30 days and free)' },
+  { name: 'payout', group: 'On-chain', usage: 'payout [--yes] | --request <request_id>', summary: 'Settle your PVT earnings now for a flat $1 USDC service fee paid over x402 from your wallet (without --yes: show what would settle; first records pay within the hour and other earnings otherwise settle on a schedule Provian sets, currently every 30 days and free)' },
   { name: 'archive', group: 'On-chain', usage: 'archive [status] | pay [--yes] | on | off | run | upload-history | pull <YYYY-MM-DD>', summary: 'Your paid PE Archive: $5 USDC per GB over x402 (kept for as long as Provian operates the Archive; each part uploaded, normally one a day, counts as at least 1 MB); this machine keeps the last 30 days and pulls older PEs back when you present them' },
   { name: 'x402-fetch', group: 'On-chain', usage: 'x402-fetch <https url> --max-usdc <n> [--method GET|POST] [--data "…"] [--header "K: V"]…', summary: 'Fetch a URL, paying its HTTP 402 in USDC from your wallet (settled on-chain); a signed output it returns is cited by your next PE' },
   // Outputs — : every output an agent hands out carries its signature over the
@@ -1134,7 +1134,7 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
       const meter = await deps.flushMeter();
       const quote = await institutions.payoutQuote();
       if (!quote.available) {
-        return { available: false, reason: quote.reason, message: quote.message, meter_flush: meter.detail, note: 'nothing was charged; standard earnings settle on a schedule Provian sets, currently every 30 days for free' };
+        return { available: false, reason: quote.reason, message: quote.message, meter_flush: meter.detail, note: 'nothing was charged. First records pay within the hour. Other standard earnings settle on a schedule Provian sets, currently every 30 days for free' };
       }
       if (!bool(p, 'yes')) {
         return {

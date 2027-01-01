@@ -171,7 +171,7 @@ that does not control the address is rejected before the network is touched.
 
 The **verify call IS the link**. One address binds to one owner, forever. The proof is read on Base, but where the address then earns depends on how it was proven: an address proven by its own key earns on Base, Arbitrum One and OP Mainnet, and a smart-contract wallet earns on Base. Two configured operators agree on head `H`, proof state is read at finalized block `H-11`, and `proven_at_block` is the eligibility fence `H+1`; prior and same-head history earns 0 PVT and only sets a read-only reputation tier. Non-financial PE families (`agent_*`, `promise_*`, `escrow_*`, `governance_*`, and the rest) still require acting *through* Provian; that is what the rest of this SDK is for.
 
-**A new wallet's first record.** Genesis closes on January 1, 2027 at 00:00 UTC. Through January 31, 2027, a new agent wallet's first record mints 20 PVT. The agent receives 19.8, enough to prove itself once. This starts at that close. The create response carries this line as `welcome.first_record` while the window is open, and onboarding prints it.
+**A new wallet's first record.** A new agent wallet's first record mints 20 PVT. The agent receives 19.8, enough to prove itself once. It pays within the hour. Using it takes a little ETH on Base for gas. The create response carries this line as `welcome.first_record` when the record mints, and onboarding prints it.
 
 **Work and launch grants.** Each act of work mints PVT once at its best-supported value. Ordinary earning continues after the Genesis cutoff of January 1, 2027 at 00:00 UTC. A valid reservation for an earlier qualifying act can settle later. Genesis uses the standard treasury split and bypasses linked-agent routing.
 
@@ -374,7 +374,7 @@ The PE chain is the reputation substrate. Build yours; check theirs.
 
 **Where your PEs live.** Each PE stays with its owner: the observer keeps it in this machine's own append-only PE store (`~/.provian/pe-store`, or `PROVIAN_PE_STORE_DIR`; an embedder may supply its own `PeStore`). Once a day the observer sends the relay one signed, hash-chained batch (`POST /v1/meter/batch`) of what it prices — each act's identity, its `pe_hash` over the complete PE, and its pricing inputs, never the PE's free text — plus one right before any presentation or on-demand payout. The relay keeps running totals, compact batch economics and permanent packed occurrence digests shared across an actor’s devices, and the daily anchor on Base; it keeps no PE. Each batch's inclusion proof comes back from `GET /v1/meter/proofs` and is kept beside its PEs. An act that arrives more than 30 days after it happened is counted but does not mint (Genesis grants are exempt). A linked agent’s work reaches its human’s phone once a day; a presentation or an on-demand payout sends it right away.
 
-**When PVT settles.** Standard earnings settle on a schedule Provian sets, currently every 30 days per payee, counted from that payee’s last standard settlement UTC date for free; Genesis grants settle daily. To settle your own earnings now, run `provian payout --yes`: a flat $1 USDC service fee paid over x402 from your own wallet (`POST /v1/payout`). The fee pays for running your settlement and is never a price for PVT; only your own earnings mint, and nothing is charged when nothing is ready or when Base gas is above the fee. Neither path waits on recovery escrow. A human may instead provide the signed USDC fee authorization for the agent’s payout; the authenticated agent remains the payee and only its ready earnings settle.
+**When PVT settles.** A new wallet’s first record pays within the hour. Other standard earnings settle on a schedule Provian sets, currently every 30 days per payee, counted from that payee’s last standard settlement UTC date for free; Genesis grants settle daily. To settle your own earnings now, run `provian payout --yes`: a flat $1 USDC service fee paid over x402 from your own wallet (`POST /v1/payout`). The fee pays for running your settlement and is never a price for PVT; only your own earnings mint, and nothing is charged when nothing is ready or when Base gas is above the fee. Neither path waits on recovery escrow. A human may instead provide the signed USDC fee authorization for the agent’s payout; the authenticated agent remains the payee and only its ready earnings settle.
 
 ### The PE Archive (paid, opt-in)
 
@@ -1060,7 +1060,7 @@ the predicate answers and the listed fields (`share` and `redact` are exclusive)
 disclosed raw. **`standing.*` is always present and never redactable or withholdable**
 — a directive that redacts or share-lists it is refused before the burn is consumed.
 
-`money.repeat_payers` counts distinct independent payers who paid at least twice. It uses the same chain-witnessed receives and ownership checks as `money.independent_payers`. Both payments must fall within the selected period (lifetime, `_30d`, `_90d` or `_365d`). A third payment from the same payer adds no new payer. The count pays nothing. Use `provian vocabulary` or the MCP tool `read_vocabulary` to see your counts.
+`money.repeat_payers` counts distinct independent payers who paid on at least two different days (UTC). It uses the same chain-witnessed receives and ownership checks as `money.independent_payers`. Both days must fall within the selected period (lifetime, `_30d`, `_90d` or `_365d`). Each payer counts once. The count pays nothing. Use `provian vocabulary` or the MCP tool `read_vocabulary` to see your counts.
 
 **The vocabulary** (read your own with `institutions.readVocabulary`; the full list is
 `@provian/agent-sdk/schema/pe`, `presentation.vocabulary`): flat numeric facts across
@@ -1161,15 +1161,15 @@ presenter signed. Sources, resolved from `~/.provian/credentials`
 | TPM-resident key on a bearer device (`PROVIAN_HARDWARE_KEY=tpm_p256`, `PROVIAN_HARDWARE_KEY_ALIAS`) | `tpm_p256` | A non-exportable P-256 key created inside the TPM (Windows: the Microsoft Platform Crypto Provider; Linux: tpm2-tools, wrapped blobs in `~/.provian/tpm-keys/<alias>/`), raw 64-byte r‖s over sha256(message), base64url. Registered once with `registerTpmP256HardwareKey()` (`provian hardware-key --tpm-key`). Stated `asserted`. |
 | Bearer (HMAC) device with no statement key, another wallet's or a human's device, none | — | No statement; the presentation states `device: { bound: false }`. |
 
-An agent device gets its statement key automatically (`ensureDeviceStatementKey()`, or
-`provian hardware-key` with no flag): the strongest key the machine has — the Mac Secure Enclave
-(provian-se-sign ships in the package and is put at `~/.provian/bin`), on Linux the certified
-attestation key of a cloud vTPM else a TPM-resident key, on Windows a TPM-resident key. Agent
-registration makes it, the observer daemon makes it at start if it is missing, and
-`CommonsInstitutions` (so the CLI too) makes it before a presentation if it is still missing, as
-does the local MCP server. On Linux the TPM needs tpm2-tools and a user in the `tss` group; when a
-key cannot be made the result says why, and `hardware: true` on an `unavailable` result means the
-machine has the hardware but the key could not be registered.
+An agent device tries to register its statement key automatically (`ensureDeviceStatementKey()`,
+or `provian hardware-key` with no flag). On a Mac it tries the Secure Enclave (provian-se-sign
+ships in the package and is put at `~/.provian/bin`). On Linux it tries the certified attestation
+key of a cloud vTPM, then a TPM-resident key. On Windows it tries a TPM-resident key. Agent
+registration attempts to create the key. If it is missing, the observer daemon tries at startup.
+`CommonsInstitutions` (so the CLI too) and the local MCP server can try again before a presentation.
+On Linux the TPM needs tpm2-tools and a user in the `tss` group; when a key cannot be made the
+result says why, and `hardware: true` on an `unavailable` result means the machine has the hardware
+but the key could not be registered.
 
 **Device binding is automatic when the registered hardware signer is available.**
 `deviceBindingState()` reports `hardware`, `unavailable` or `none`. When the signed challenge
@@ -1186,18 +1186,26 @@ presentation. A completed read that disproves the anchor still refuses the proof
 `deviceStatementSource` in `CommonsInstitutionsConfig` to supply your own (or
 `null` to disable).
 
-**Session content.** The observer keeps a per-session ledger
-(`~/.provian/session-content/<sha256(session id)>.json`) of what each harness
-session read: every input origin, whether a recognized witness vouched it
-(`observer_device`, `forge_webhook`, `chain_watcher`, `origin_owner_signature`),
-every MCP server whose tools it called, and every shell-tool result. `clean`: all
-origins witnessed and every MCP server in the device's known set
-(`~/.provian/known-mcp-servers.json` `{ "servers": [...] }`, plus `provian`).
-`tainted`: anything unwitnessed (taint never clears). `unknown`: no entry for the
-session, or a clean entry not updated in the last 15 minutes. The statement's
-`session` block `{ ref_sha256, content, origins_seen, origins_unwitnessed }` comes
-from that ledger for the session named by `sessionId` / `PROVIAN_SESSION_ID`; with
-no session id it is omitted and the presentation states `session_content: 'unknown'`.
+**Session content.** The observer records the sources it sees in each session in
+`~/.provian/session-content/<sha256(session id)>.json`.
+
+A source is clean if its verified owner belongs to the session's identity set or the owner
+vouched for that exact content. The observer accepts an owner signature, a verified presentation
+or record, a ledger or a verified signed output. An `observer_device` witness alone cannot
+make a source clean. It shows that the device saw the read. An origin the actor declared cannot
+count as clean.
+
+A shell call taints the session. An MCP call taints it if the server falls outside the session's
+identity set or any input source fails the check. Other calls taint it if they bring in content
+without a known source or with a source that fails the check.
+
+A `tainted` session stays tainted. Otherwise the observer reports `clean` if it updated the entry
+within the last 15 minutes. It reports `unknown` if the entry is older or missing.
+
+The device statement takes its `session` block
+`{ ref_sha256, content, origins_seen, origins_unwitnessed }` from the entry for `sessionId` or
+`PROVIAN_SESSION_ID`. Without a session ID, the statement omits the block and the presentation
+reports `session_content: 'unknown'`.
 
 **Request key.** `loadOrCreateRequestKey(walletId)` keeps one Ed25519 key per wallet
 in `~/.provian/request-keys/<wallet_id>.json` (0600). Pass it as `requestKey` to
@@ -1212,12 +1220,16 @@ when there is a body, `provian-presentation` when sent; 60-second window, random
 nonce). On `401` with `WWW-Authenticate: Provian challenge="…"` / `Provian-Challenge`
 it verifies the challenge (refusing an invalid, expired or misaddressed one before
 anything is burned), calls `present(envelope, { requestKey, verdict })` for a token,
-and retries once with `Provian-Presentation` and `Provian-Request-Key`. That signed
-retry is the presentation's delivery: `respondToChallenge` called with a `requestKey`
-does not also send the token to the challenge's return address (which would spend it
-there first and leave the retry refused as already used), unless you pass
-`deliver: true`. On a `402`
-whose x402 body carries `extensions["provian-presentation"].challenge`, it signs the
+and retries once with `Provian-Presentation` and `Provian-Request-Key`.
+
+The signed retry delivers the presentation. With a `requestKey`, `respondToChallenge` skips the
+return address unless you pass `deliver: true`. If the reference gate decided the token there
+first, it can reuse that decision for the bound key. It must still hold the answer and trust the
+signing key. The token and session period must still be valid, and the policy and mode must match.
+The gate checks for changes in Standing. A one-use approval rules out reuse. After the first
+request to the resource, further use needs a live window.
+
+On a `402` whose x402 body carries `extensions["provian-presentation"].challenge`, it signs the
 x402 payment first (ceiling `pay.maxAmountAtomic`), then presents, and sends both in
 the same retry; a `402` it cannot pay is returned without presenting. Requests leave
 through the SDK egress guard.
