@@ -762,6 +762,11 @@ export {
   type HardwareWitnessInput, type HardwareWitnessProvider, type HardwareScheme,
 } from './hardware-witness';
 
+// Check a hardware report anyone's machine signed, and make one on yours (docs/ATTESTATION.md).
+// Everything else is in `@provian/agent-sdk/attest`.
+export { verifyHardwareReport, collectHardwareReport } from './attest';
+export type { HardwareReport, HardwareReportVerification, VerifyHardwareReportOptions, CollectHardwareReportOptions } from './attest';
+
 // PE meter : a PE lives with its owner. The device's own PE store
 // (operators may supply their own `PeStore`), the daily batcher, and proving an act from it.
 export { FsPeStore, MemoryPeStore, defaultPeStoreRoot, PE_STORE_DIR_ENV, PeStoreCorruptError } from './meter/pe-store';
@@ -835,6 +840,8 @@ export type { RobotsRule } from './robots';
 // An owner halts their agent at every gate, or lifts the halt.
 export { haltAgent, liftAgentHalt, ownerHaltSigningText, ownerKeySigner, OwnerHaltRequestError } from './owner-halt';
 export type { OwnerHaltAction, OwnerHaltRequest, OwnerHaltResult } from './owner-halt';
+export { agentHaltLink, readHaltLinkAgent, AGENT_HALT_URL } from './agent-halt-link';
+export type { HaltLinkAgent } from './agent-halt-link';
 
 // Work receipts (provian.receipt.v1, docs/WORK_RECEIPTS.md): the format and a checker that needs no
 // account, no wallet and no Provian server.
@@ -857,6 +864,9 @@ export type { PublishReceiptOptions, PublishedReceipt, PublishedReceiptView, Rec
 export { openReceiptMachine, receiptWalletOf } from './receipt-verbs';
 export type { ReceiptMachine } from './receipt-verbs';
 export type { ReceiptRecorder } from './receipt-recorder';
+// A link that asks a person to publish a receipt in their own Provian app, and the way back.
+export { receiptRequestLink, readReceiptReturn, RECEIPT_REQUEST_LINK, RECEIPT_REQUEST_MAX_CHARS } from './receipt-request';
+export type { ReceiptLinkRequest, ReceiptRequestFigures, ReceiptRequestProblem, ReceiptReturn } from './receipt-request';
 export {
   verifyReceiptEvidence, receiptShapeError, receiptDigestOf, receiptSigningText, receiptLineLeafOf,
   receiptLinesRootOf, receiptActsDigestOf, hideReceiptLines, receiptTextError, receiptRedactedDigestOf,
@@ -1017,7 +1027,7 @@ export type { StandingMembershipAuthorization, StandingMembershipMandate } from 
 // The recorder (docs/RECORDER.md): a person's own record of the work done on their computer, sent as
 // figures to the apps they connect. It needs no wallet and no Provian account.
 export {
-  connectRecorder, disconnectRecorder, shareRecorderActions, reportRecorderNow, addRecorderProject,
+  connectRecorder, disconnectRecorder, shareRecorderActions, shareRecorderStatus, reportRecorderNow, addRecorderProject,
   recorderProjects, recorderProjectActs, moveRecorderProject, recorderMeasures, recorderStatus,
 } from './recorder';
 export type {
@@ -1025,6 +1035,7 @@ export type {
   RecorderOptions, RecorderReportOutcome, RecorderStatus,
 } from './recorder';
 export type { RecorderReport } from './recorder/connections';
+export type { RecorderHeartbeat, RecorderSource } from './recorder/heartbeat';
 export type { ActionRow as RecorderAction } from './recorder/session-activity';
 
 export { ensureObserverForCommand } from './observer/restart-hook';
