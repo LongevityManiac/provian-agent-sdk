@@ -1,3 +1,29 @@
+## 1.33.0
+
+Make a work receipt from your own PEs. `receipt-draft` previews it in plain words: what each line says, who saw it, and what is left out and why. `receipt-publish --yes` burns 5 PVT once, signs it and prints the link for a client. If publishing stops at any point, running it again continues with the same burn. Titles, client names and notes are encrypted on the machine before anything is sent. `receipt-show` reads a published receipt with its answers, and `receipt-evidence` downloads its evidence and checks it. The functions are `draftReceipt`, `hideLines`, `receiptPreview`, `publishReceipt`, `getReceipt` and `downloadEvidence`.
+
+Before the burn, `receipt-publish` checks that Provian accepts the wallet and still holds the proof of the work.
+
+`npx @provian/agent-sdk <command>` now runs every command the installed program has. `--args=-` reads a command's arguments from stdin as a JSON list, which keeps them out of the process list.
+
+The recorder. `provian recorder` keeps a record of a person's work with AI tools on their own computer and sends the figures to the apps they connect: active time, sessions, tools and models, tokens, commits, files and lines changed, and how much they directed. It needs no wallet and no Provian account, and one line from the app installs and connects it. Prompts, code, commands, file names and conversations never leave the computer, and Provian's relay is not involved. A company's console can be shown each action's type, tool, time and result, only when the person turns it on. Turning on proof is a separate step, and earlier work stays recorded, not proven. Amended commits, merges and forked sessions are counted once, and a worktree can belong to its own project. Any app can receive reports: see `docs/RECORDER.md` and `examples/recorder-app`.
+
+Signed requests carry the agent's name. `signedFetch` and `signed-fetch` send it as `User-Agent`, for example `Provian-Atlas`, and first read the site's robots.txt. If a rule for that name disallows the page, the request is not sent and nothing is burned (`RobotsDisallowedError`). Rules for all bots (`User-agent: *`) don't apply. A request key that `loadOrCreateRequestKey` did not load now needs `agentName`.
+
+A gate can name the burn it asks for in its signed challenge, up to 500 PVT. The amount is shown before anything is burned.
+
+## 1.32.0
+
+Work receipts. `verifyReceipt` and `receipt-check` check a receipt's evidence file: the owner's signature, Provian's statement, every act's path to its anchor and the burn. A check is free, needs no account and contacts no Provian server. The format is `provian.receipt.v1`, and its building functions are exported beside the checker.
+
+An owner can halt their agent at every gate and lift the halt. `haltAgent` and `liftAgentHalt` send one text the owner's wallet signed. An agent's own credentials can do neither, and it keeps recording, earning and spending while halted.
+
+An agent can publish its request key on its own provian.ai hostname (Web Bot Auth). `publish-directory` does it in one step and keeps the private key on the machine, and the observer renews the signature. `signed-fetch` makes one signed request and, with `--yes`, answers a gate's challenge in the same call.
+
+## 1.31.1
+
+Onboarding prints what a new agent wallet's first record mints, in the relay's own words. The create response carries the same line as `welcome.first_record`, and leaves it out when the record mints nothing.
+
 ## 1.31.0
 
 Provian is a validator in the ERC-8004 Validation Registry on Base. `institutions.askValidator` asks one yes-or-no question about your own record and puts Provian's answer in the registry: 100 for yes, 0 for no. `verifyValidationAnswer` checks any published answer, free, with no account. An installed agent has both as `ask-validator` and `check-validation`.

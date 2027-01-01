@@ -82,6 +82,12 @@ import { miss, ongoing, recorded, TOOL_WITNESS_IDLE_MS, type Recognition } from 
  * ids (or, with neither, a digest of its own records, so a copy or a rename is the same response)
  * before it is emitted, so a response another lane already witnessed is never emitted again; its relay
  * turn id is the cross-lane call-id anchor.
+ *
+ * The recorder: given an `activity` sink, the lane also hands it each live record and each complete
+ * response, tool-calling or not, for the person's own activity ledger. That never changes what mints.
+ * With `recordOnly` that is all the lane does: it claims nothing, decides nothing and makes no PE. It then
+ * reads every store (no wallet, no registered device), or, with `otherLanes`, exactly the stores this lane
+ * leaves to another lane, for the person's record beside the lane that witnesses them.
  */
 import { SeenBlobs } from './agent-host-seen';
 import fs from 'fs';
@@ -106,6 +112,7 @@ import { AGENT_LANE_UNREADABLE_GRACE_MS } from '../../agent-lane-claim';
 import { defaultProcessLister, fileBirthMs, processListReadAt, ProgramSightings, sightingsVerdict, LIVE_CLOCK_SKEW_MS, LIVE_WRITE_LAG_MS, type LivenessRefusal, type ProcessLister, type SightingsState } from '../../running-programs';
 import { KNOWN_AI_TOOLS, aiToolsForStore, runningAiTools, type AiToolIdentity } from '../../ai-tools';
 import { sqliteAvailability, withReadOnlyDb } from './record-store';
+import type { SessionActivity } from '../../../recorder/session-activity';
 
 export const PROVIDER_SESSION_LANE_TOOL = 'provian:transcript';
 export const PROVIDER_SESSION_POLL_MS = 5_000;
@@ -181,6 +188,8 @@ interface State {
   agentHostSeenAt?: number;
   /** When the lane last read the agent host's sessions: a longer gap than AGENT_HOST_PASS_GAP_MS was not read live. */
   agentHostPassAt?: number;
+  /** `otherLanes`: which programs' stores this reader was reading. */
+  otherLanes?: string;
   /** Per listed AI tool: what was read from its stores since it last yielded a witnessed response. */
   toolWitness?: Record<string, ToolWitnessState>;
 }
@@ -402,6 +411,9 @@ export function storeLabel(file: string, roots: readonly string[]): string {
   return 'session-store';
 }
 
+/** A described or set-up program's name, as store names are written. */
+const programName = (n: string): string => n.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+
 /** True when one of a store's names is one of these program names (a program set up on another lane). */
 export function storeNamedFor(names: readonly string[], programs: readonly string[]): boolean {
   return names.some(label => programs.some(n => n === label || n.startsWith(label + '-') || n.split('-')[0] === label));
@@ -485,10 +497,19 @@ export class ProviderSessionPlugin implements ObserverPlugin {
   /** Per tool's witness count: the call ids its recognized responses carried (in memory; a restart starts afresh). */
   private readonly knownCalls = new WeakMap<ToolWitnessState, Set<string>>();
   private readonly standDown: () => boolean;
+  private readonly activity: SessionActivity | null;
+  private readonly recordOnly: boolean;
+  /** Whose stores are read: this lane's own, those of the programs on other lanes, or every one. */
+  private readonly reads: 'own' | 'other_lanes' | 'all';
+  private readonly warn: (msg: string, extra?: Record<string, unknown>) => void;
   /** A tool-calling response was recognized while the process lane held the machine: move it at the end of this pass. */
   private moveDue = false;
 
-  constructor(options: { home?: string; roots?: () => string[]; statePath?: string; now?: () => number; registry?: ProgramWitnessRegistry; ledger?: () => TurnLedger; agentLane?: SessionLaneClaim; processes?: ProcessLister; birthMs?: (st: fs.Stats) => number; sightings?: SightingsState; aiTools?: readonly AiToolIdentity[]; tableStores?: () => string[]; agentHostDir?: string | null; sessionContent?: SessionContentLedger } = {}) {
+  constructor(options: { home?: string; roots?: () => string[]; statePath?: string; now?: () => number; registry?: ProgramWitnessRegistry; ledger?: () => TurnLedger; agentLane?: SessionLaneClaim; processes?: ProcessLister; birthMs?: (st: fs.Stats) => number; sightings?: SightingsState; aiTools?: readonly AiToolIdentity[]; tableStores?: () => string[]; agentHostDir?: string | null; sessionContent?: SessionContentLedger; activity?: SessionActivity; recordOnly?: boolean; otherLanes?: boolean; log?: (level: 'warn', msg: string, extra?: Record<string, unknown>) => void } = {}) {
+    this.warn = (msg, extra) => (options.log ?? ((l, m, e) => this.observer?.log(l, m, e)))('warn', msg, extra);
+    this.activity = options.activity ?? null;
+    this.recordOnly = options.recordOnly ?? false;
+    this.reads = !this.recordOnly ? 'own' : options.otherLanes ? 'other_lanes' : 'all';
     const home = options.home ?? os.homedir();
     this.statePath = options.statePath ?? path.join(home, '.provian', 'provider-session-state.json');
     this.sessionContent = options.sessionContent ?? sessionContentLedgerFor(path.join(path.dirname(this.statePath), 'session-content'), home);
@@ -515,7 +536,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
 
   async init(observer: ProvianObserver): Promise<void> { this.observer = observer; }
   async start(): Promise<void> { this.queue = Object.values(this.state.pending); await this.rescan(); }
-  async stop(): Promise<void> { await this.polling; this.save(); this.saveHostSeen(); }
+  async stop(): Promise<void> { await this.polling; this.recording(() => this.activity?.flush(true)); this.save(); this.saveHostSeen(); }
   async finalize(): Promise<void> { this.save(); }
   setDeviceRegisteredAtMs(ms: number | null): void { this.deviceRegisteredAtMs = ms; }
   tick(_session: SessionState | null): PluginContribution | null {
@@ -538,7 +559,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
   }
   rescan(): Promise<void> {
     return this.polling ??= this.poll().catch(err => {
-      this.observer?.log('warn', 'capture.provider_sessions_pass_failed', { error: err instanceof Error ? err.message : String(err) });
+      this.warn('capture.provider_sessions_pass_failed', { error: err instanceof Error ? err.message : String(err) });
     }).finally(() => { this.polling = null; });
   }
   /** The listed AI tool a source's store belongs to (by its label), or null. */
@@ -570,22 +591,91 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     return out;
   }
 
-  private save(): void { writeLocal(this.statePath, this.state); }
+  /** A fault in the recorder never stops this lane. */
+  private recording(fn: () => void): void {
+    try { fn(); } catch (err) { this.warn('recorder.activity_not_kept', { error: err instanceof Error ? err.message : String(err) }); }
+  }
+
+  private save(): void {
+    // Its rows first: the state says how far was read.
+    this.recording(() => this.activity?.flush());
+    writeLocal(this.statePath, this.state);
+  }
 
   /** Session roots a described program owns are read by the transcript lane, never here. */
-  private describedRoots(): string[] {
+  private describedRoots(): string[] { return this.describedPrograms().map(p => p.root); }
+
+  private describedPrograms(): Array<{ root: string; names: string[] }> {
     try {
-      return this.registry.programs().filter(p => p.session).map(p => { try { return fs.realpathSync(p.session!.root); } catch { return p.session!.root; } });
+      return this.registry.programs().filter(p => p.session).map(p => {
+        let root = p.session!.root;
+        try { root = fs.realpathSync(root); } catch { /* not there yet */ }
+        return { root, names: [p.program, ...(p.processNames ?? [])].map(programName) };
+      });
     } catch { return []; }
   }
 
-  private async discover(): Promise<void> {
+  /** Whether a store is another lane's: its program is set up on one, or it is described for one. */
+  private onOtherLane(file: string, real: string, roots: readonly string[], described: readonly string[], otherLane: readonly string[]): boolean {
+    return storeNamedFor(storeNames(file, roots), otherLane) || described.some(r => real === r || real.startsWith(r + path.sep));
+  }
+
+  /** Whether discovery passes a file over. This lane still lists the stores of a program on the OTel or proxy lane, to keep its place at their end. */
+  private notListed(file: string, real: string, roots: readonly string[], described: readonly string[], otherLane: readonly string[]): boolean {
+    if (this.reads === 'all') return false;
+    if (this.reads === 'other_lanes') return !this.onOtherLane(file, real, roots, described, otherLane);
+    return described.some(r => real === r || real.startsWith(r + path.sep));
+  }
+
+  /** Where to look: a described store can sit outside the usual places. */
+  private rootsToWalk(described: readonly string[]): string[] {
     const roots = this.roots();
+    const under = (r: string): boolean => roots.some(x => { let real = x; try { real = fs.realpathSync(x); } catch { /* not there */ } return r === real || r.startsWith(real + path.sep); });
+    return this.reads === 'other_lanes' ? [...roots, ...described.filter(r => !under(r))] : roots;
+  }
+
+  /** A store's label; for another lane's, one that sits outside its tool's own folder goes by the program it is described for. */
+  private labelOf(file: string, roots: readonly string[]): string {
+    const label = storeLabel(file, roots);
+    if (this.reads !== 'other_lanes' || aiToolsForStore([label], this.aiTools).length) return label;
+    let real = file; try { real = fs.realpathSync(file); } catch { /* vanished */ }
+    const owner = this.describedPrograms().find(p => real === p.root || real.startsWith(p.root + path.sep));
+    return (owner && this.aiTools.find(t => storeNamedFor(t.stores, owner.names))?.stores[0]) ?? label;
+  }
+
+  /**
+   * `otherLanes`: whether any program is on another lane, reading afresh when which ones changed. This
+   * lane read a store until its program left, so what is there then was already counted.
+   */
+  private otherLanesChanged(described: readonly string[], otherLane: readonly string[]): 'none' | 'same' | 'changed' {
+    if (!described.length && !otherLane.length) {
+      if (this.state.otherLanes !== undefined) { delete this.state.otherLanes; this.save(); }
+      return 'none';
+    }
+    const now = hash(JSON.stringify([described, otherLane]));
+    if (this.state.otherLanes === now) return 'same';
+    this.open.clear(); this.readPos.clear(); this.stamps.clear(); this.refusedAt.clear(); this.seenRows.clear(); this.storeDirs.clear();
+    this.state.files = {}; this.state.tables = {}; delete this.state.agentHostSeenAt; delete this.state.lastDiscoveryAtMs;
+    this.state.watermark = this.now(); this.files = []; this.lastDiscovery = -Infinity;
+    this.state.otherLanes = now;
+    return 'changed';
+  }
+
+  private async discover(): Promise<void> {
     const described = this.describedRoots();
+    const roots = this.rootsToWalk(described), otherLane = this.otherLaneNames();
+    // Reading other lanes' stores only, a folder that can hold none is not walked.
+    const walked = (dir: string): boolean => {
+      if (this.reads !== 'other_lanes') return true;
+      const names = storeNames(path.join(dir, 'x'), roots);
+      if (!names.length || storeNamedFor(names, otherLane)) return true;
+      let real = dir; try { real = fs.realpathSync(dir); } catch { return false; }
+      return described.some(r => r === real || r.startsWith(real + path.sep) || real.startsWith(r + path.sep));
+    };
     const floor = this.now() - PROVIDER_SESSION_MAX_AGE_MS;
     const found: string[] = [];
     const walk = async (dir: string, depth: number): Promise<void> => {
-      if (found.length >= MAX_FILES) return;
+      if (found.length >= MAX_FILES || !walked(dir)) return;
       let entries: fs.Dirent[];
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
@@ -596,8 +686,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
           try {
             const st = await fs.promises.stat(p);
             if (st.mtimeMs < floor) continue;
-            const real = fs.realpathSync(p);
-            if (described.some(r => real === r || real.startsWith(r + path.sep))) continue;
+            if (this.notListed(p, fs.realpathSync(p), roots, described, otherLane)) continue;
             found.push(p);
           } catch { /* vanished */ }
         }
@@ -621,6 +710,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     const known = new Set(this.files);
     const floor = this.now() - PROVIDER_SESSION_MAX_AGE_MS;
     const described = this.describedRoots();
+    const roots = this.rootsToWalk(described), otherLane = this.otherLaneNames();
     for (const dir of this.storeDirs) {
       let entries: fs.Dirent[];
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
@@ -630,8 +720,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
         if (known.has(p) || this.files.length >= MAX_FILES) continue;
         try {
           if (fs.statSync(p).mtimeMs < floor) continue;
-          const real = fs.realpathSync(p);
-          if (described.some(r => real === r || real.startsWith(r + path.sep))) continue;
+          if (this.notListed(p, fs.realpathSync(p), roots, described, otherLane)) continue;
           this.files.push(p); known.add(p);
         } catch { /* vanished */ }
       }
@@ -640,6 +729,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
 
   /** One read of the process table this pass: which AI tools are running, and since when the OS says. */
   private observePrograms(): void {
+    if (this.recordOnly) return; // only a mint asks whether the tool was running
     let procs: ReturnType<ProcessLister> = null;
     try { procs = this.listProcesses(); } catch { procs = null; }
     if (procs === null) this.tableUnreadable++;
@@ -651,14 +741,14 @@ export class ProviderSessionPlugin implements ObserverPlugin {
   /** Names of programs set up on the OTel or proxy lane: those lanes witness their stores. */
   private otherLaneNames(): string[] {
     try {
-      const norm = (n: string) => n.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
       return this.registry.programs().filter(p => p.lane === 'otel' || p.lane === 'model_proxy')
-        .flatMap(p => [p.program, ...(p.processNames ?? [])]).map(norm).filter(Boolean);
+        .flatMap(p => [p.program, ...(p.processNames ?? [])]).map(programName).filter(Boolean);
     } catch { return []; }
   }
 
   private async poll(): Promise<void> {
     this.lastPoll = this.now();
+    if (this.reads === 'other_lanes' && this.otherLanesChanged(this.describedRoots(), this.otherLaneNames()) === 'none') return;
     const down = this.standDown();
     if (down) {
       // The claim cannot be read: nothing here mints. A moment's failure to read it (a busy disk, a
@@ -686,15 +776,14 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     if (rec && rec !== 'unreadable' && rec.cutMs !== null && this.state.cutApplied !== rec.cutMs) this.applyCut(rec.cutMs);
     if (this.now() - this.lastDiscovery >= PROVIDER_SESSION_DISCOVERY_MS) await this.discover();
     else await this.relistStoreDirs();
-    const roots = this.roots();
-    this.observePrograms();
     // Read every poll, so a program described or set up on another lane leaves this lane at once.
     const described = this.describedRoots();
+    const roots = this.rootsToWalk(described);
+    this.observePrograms();
     const otherLane = this.otherLaneNames();
     for (const file of this.files) {
       let real = file; try { real = fs.realpathSync(file); } catch { /* vanished */ }
-      if (storeNamedFor(storeNames(file, roots), otherLane)
-        || described.some(r => real === r || real.startsWith(r + path.sep))) { this.leaveToOtherLane(file, roots); continue; }
+      if (this.reads === 'own' && this.onOtherLane(file, real, roots, described, otherLane)) { this.leaveToOtherLane(file, roots); continue; }
       // One file the lane cannot read never stops the pass.
       try { await this.readFile(file, roots); } catch (err) {
         this.observer?.log('debug', 'capture.provider_sessions_file_unreadable', { error: err instanceof Error ? err.message : String(err) });
@@ -703,7 +792,9 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     }
     for (const db of this.tableStores()) {
       const source = hash(db + '#cursorDiskKV');
-      if (storeNamedFor(storeNames(db, roots), otherLane)) {
+      const elsewhere = storeNamedFor(storeNames(db, roots), otherLane);
+      if (this.reads === 'other_lanes' && !elsewhere) continue;
+      if (this.reads === 'own' && elsewhere) {
         // Another lane witnesses this program: read here again only from the table's end.
         this.open.delete(source); this.waiting.delete(source); this.seenRows.delete(source); delete this.state.tables?.[source];
         this.forgetTool(GROK_BUILD_DESKTOP_LABEL);
@@ -714,7 +805,8 @@ export class ProviderSessionPlugin implements ObserverPlugin {
       }
       await turn();
     }
-    const hostSessions = this.agentHostDir === null ? null : grokBuildAgentHostSessions(this.agentHostDir);
+    const hostElsewhere = storeNamedFor(GROK_BUILD_DESKTOP_NAMES, otherLane);
+    const hostSessions = this.agentHostDir === null || (this.reads === 'other_lanes' && !hostElsewhere) ? null : grokBuildAgentHostSessions(this.agentHostDir);
     if (hostSessions !== null) this.indexAgentHost(hostSessions);
     if (hostSessions !== null) this.state.agentHostSeenAt ??= this.now();
     // Was the lane reading the agent host just before this pass? If not, what was written meanwhile is history.
@@ -722,7 +814,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     const live = prevPass !== undefined && this.now() - prevPass <= AGENT_HOST_PASS_GAP_MS ? prevPass : null;
     for (const db of (hostSessions ?? []).slice(0, AGENT_HOST_SESSIONS_MAX)) {
       const source = hash(db + '#agentHost');
-      const away = storeNamedFor(GROK_BUILD_DESKTOP_NAMES, otherLane);
+      const away = this.reads === 'own' && hostElsewhere;
       // Another lane witnesses this program: each chat is kept at its end, read here again only from there.
       if (away) this.forgetTool(GROK_BUILD_DESKTOP_LABEL);
       try { await this.readAgentHostSession(db, source, away ? 'away' : live === null ? 'gap' : 'live', live); } catch (err) {
@@ -853,13 +945,13 @@ export class ProviderSessionPlugin implements ObserverPlugin {
       const birth = this.birthMs(st);
       const birthKnown = Number.isFinite(birth) && birth > 0;
       const born = birthKnown ? birth >= this.state.watermark : st.mtimeMs >= this.state.watermark;
-      fsState = this.state.files[source] = { cursor: born ? 0 : st.size, readTo: born ? 0 : st.size, dev: st.dev, ino: st.ino, tail: '', label: storeLabel(file, roots), seenMtimeMs: st.mtimeMs };
+      fsState = this.state.files[source] = { cursor: born ? 0 : st.size, readTo: born ? 0 : st.size, dev: st.dev, ino: st.ino, tail: '', label: this.labelOf(file, roots), seenMtimeMs: st.mtimeMs };
       if (!born) { fsState.tail = this.tailHash(file, st.size); this.stamps.set(source, stamp); return; }
       if (birthKnown) {
         // Records may predate the file's birth back to when the store's tool process started (a
         // headless run writes its file after its first response), never more than LIVE_WRITE_LAG_MS.
         const from = this.sightings.coveringFrom(aiToolsForStore(storeNames(file, roots), this.aiTools), birth);
-        const floor = from === null ? birth - LIVE_CLOCK_SKEW_MS : Math.min(birth - LIVE_CLOCK_SKEW_MS, Math.max(birth - LIVE_WRITE_LAG_MS, from));
+        const floor = this.recordOnly ? birth - LIVE_WRITE_LAG_MS : from === null ? birth - LIVE_CLOCK_SKEW_MS : Math.min(birth - LIVE_CLOCK_SKEW_MS, Math.max(birth - LIVE_WRITE_LAG_MS, from));
         firstSight = { floor, belowFloor: 'before_file_birth' };
       } else {
         firstSight = { floor: Math.max(this.state.watermark, this.firstSightFloor ?? this.state.watermark) - LIVE_CLOCK_SKEW_MS, belowFloor: 'before_first_sight' };
@@ -1283,6 +1375,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     this.recordsRead++;
     const ctx = this.context.get(source) ?? { model: null, cwd: null, host: null };
     const reading = readProviderRecord(record);
+    if (this.activity) this.recordActivity(this.activity, source, record, reading, lineStart, window);
     const tw = this.toolOf(source);
     if (tw) {
       tw.lastReadAt = this.now();
@@ -1331,7 +1424,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     cur.content.update(text).update('\n');
     // What the session read, for its session-content verdict (whether or not this response mints).
     const file = this.paths.get(source);
-    if (file && r.calls.length) {
+    if (file && r.calls.length && !this.recordOnly) {
       const witness = this.observer?.observerDeviceWitness() ?? null;
       this.sessionContent.record(sessionIdsForFile(file), r.calls.map(c => ({ name: c.name, origins: toolInputOriginDrafts(c.name, c.input).map(d => stampWitness(d, witness)) })));
     }
@@ -1362,8 +1455,27 @@ export class ProviderSessionPlugin implements ObserverPlugin {
   private close(source: string): void {
     const p = this.open.get(source);
     this.open.delete(source);
-    if (p) this.decide(source, p);
+    if (p && this.activity && !p.refusal) {
+      this.recording(() => this.activity?.response(source, {
+        provider: p.provider, responseId: p.responseId, item: p.item, start: p.start, end: p.end, model: p.model,
+        input: p.input, output: p.output, cwd: p.cwd, digest: p.content.copy().digest('hex'), position: p.startOrdinal,
+      }));
+    }
+    if (p && !this.recordOnly) this.decide(source, p);
     this.advanceCursor(source);
+  }
+
+  /** The recorder keeps a record under the same time checks a mint does. */
+  private recordActivity(activity: SessionActivity, source: string, record: unknown, reading: RecordReading, lineStart: number, window: ReadWindow): void {
+    const own = recordTime(record);
+    const again = lineStart < window.rereadEnd;
+    if (own === null || this.liveness(own, lineStart, window)) return;
+    this.recording(() => activity.record({
+      source, file: this.paths.get(source), position: lineStart, label: this.state.files[source]?.label ?? (this.state.tables?.[source] ? GROK_BUILD_DESKTOP_LABEL : ''),
+      record, at: own, again,
+      cwd: reading.kind === 'usage' ? null : reading.cwd, model: reading.kind === 'response' ? reading.response.model : reading.kind === 'other' ? reading.model : null,
+      calls: reading.kind === 'response' ? reading.response.calls : [],
+    }));
   }
 
   private notLive(p: Pending, reason: LivenessRefusal): void {
@@ -1447,6 +1559,8 @@ export class ProviderSessionPlugin implements ObserverPlugin {
     if (!claimKeys.length) claimKeys.push(`f:${hash(key)}`);
     const turnId = computeTurnId(callIds, 'ps:' + hash(key)).slice(0, TURN_ID_MAX_CHARS);
     const markers = turnLineageMarkers(p.calls, p.cwd);
+    let project: string | null = null;
+    this.recording(() => { project = this.activity?.projectOf(source, p.cwd) ?? null; });
     if (!this.ledger().claim(claimKeys, { turn_id: turnId, at: p.end, provider: p.provider, ...markers, ...(p.host ? { host: p.host } : {}) }, p.calls.length, scope)) { this.skippedClaimed++; return; }
     let origins: NonNullable<PluginPE['input_origins']> = [];
     for (const c of p.calls) origins = mergeInputOrigins(origins, toolInputOriginDrafts(c.name, c.input).map(d => stampWitness(d, witness))) ?? [];
@@ -1468,7 +1582,7 @@ export class ProviderSessionPlugin implements ObserverPlugin {
         cpu_seconds: null, memory_peak_mb: null, energy_joules: null, gpu_seconds: null, model_parameters: null, framework: p.provider, hardware_class: null,
       },
       windowStart: p.start, windowEnd: Math.max(p.end, p.start + 1), occurredAtMs: p.end,
-      identityDecided: true, idempotencyKey,
+      identityDecided: true, idempotencyKey, ...(project ? { projectRefs: [project] } : {}),
     };
     this.state.pending[idempotencyKey] = pe; this.queue.push(pe); this.save();
     this.ledger().settle(turnId);

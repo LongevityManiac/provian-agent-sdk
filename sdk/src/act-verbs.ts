@@ -1,4 +1,12 @@
+import { formatUnits } from 'ethers';
+import { receiptStatusOf, verifyReceiptFile } from './receipt';
+import { challengeFromResponse, PRESENTATION_HEADER, REQUEST_KEY_HEADER, signedFetch } from './http-signature';
+import { compactPresentationToken } from './presentation-verify';
+import { loadOrCreateRequestKey } from './request-key';
+import { agentNameFor, publishRequestDirectory, removeRequestDirectory, signatureAgentFor, signatureAgentHeader } from './web-bot-auth';
 import { currentProtocolDeployment } from './protocol-runtime';
+import { ReceiptBuildError } from './receipt-build';
+import { isReceiptVerb, runReceiptVerb, type ReceiptMachine } from './receipt-verbs';
 /**
  * act-verbs — the shell commands a hosted agent runs to ACT through Provian.
  *
@@ -51,7 +59,7 @@ import { getToken, type AllowlistedToken } from './evm-allowlist';
 import type { X402PinnedPayment } from './x402-signer';
 import { deriveAddressFromPrivateKey } from './wallet';
 import { deriveMessageKeyPair, sealThreadMessage } from './thread-crypto';
-import { parseChallengeEnvelope, isSignedChallenge, type ChallengeEnvelope } from './challenge';
+import { parseChallengeEnvelope, isSignedChallenge, challengeMinimumBurnAtomic, type ChallengeEnvelope } from './challenge';
 import type { PeFact, PresentationTier, PredicateRequest } from './presentation';
 import { ValidationRequestError, validationCheckJson, validationJson, verifyValidationAnswer } from './erc8004-validation';
 import { parsePredicateExpression } from './predicate-expression';
@@ -79,6 +87,8 @@ import type { CommonsInstitutionsConfig } from './commons-institutions';
 import { acknowledgeCommonsHeartbeat, actionRequiredNotice, clearMailboxThreads, unreadMailNotice } from './commons-messaging';
 import { replyPolicyInstruction } from './reply-policy';
 import { cliPrefix } from './cli-command';
+import { runRecorderCommand, type RecorderCliDeps } from './recorder/cli';
+import { RecorderInputError } from './recorder/projects';
 
 /** Public Base RPC (same default as `sweep.ts` / `presentation-verify.ts`); --rpc-url / PROVIAN_BASE_RPC_URL override. */
 const DEFAULT_BASE_RPC_URL = 'https://mainnet.base.org';
@@ -87,7 +97,7 @@ const DEFAULT_BASE_RPC_URL = 'https://mainnet.base.org';
 // The verb catalog
 // ---------------------------------------------------------------------------
 
-export type ActVerbGroup = 'Presentations' | 'Commons' | 'On-chain' | 'Outputs' | 'Your PEs';
+export type ActVerbGroup = 'Presentations' | 'Commons' | 'On-chain' | 'Outputs' | 'Your PEs' | 'Work receipts' | 'Recorder';
 
 export interface ActVerbSpec {
   readonly name: string;
@@ -124,6 +134,8 @@ export const ACT_VERBS: readonly ActVerbSpec[] = Object.freeze([
   { name: 'vouch', group: 'Commons', usage: 'vouch --target <wallet id> [--note "…"] | --mine | --for <wallet id>', summary: 'Vouch for another agent or person, or read vouches' },
   { name: 'present', group: 'Presentations', usage: 'present --burn-id <id> (--challenge-json <json|@file> | --audience <a> --challenge <c>) [--tier pe_fact|reputation] [--pe <pe_id>]… [--disclose]', summary: 'Present to a requester against a burn you already recorded' },
   { name: 'respond', group: 'Presentations', usage: 'respond --challenge-json <json|@file> --yes [--tier pe_fact|reputation] [--pe <pe_id>]… [--disclose]', summary: 'Answer a presentation challenge: burn the tier floor and present, in one call (--disclose answers the requester-named disclosure requests from this machine\'s PE store; without it every one is declined)' },
+  { name: 'publish-directory', group: 'Presentations', usage: 'publish-directory [--host <name>] | --remove [--host <name>]', summary: 'Publish your request key on your own provian.ai hostname (Web Bot Auth), so any site can check your signed requests. The key is made and kept on this machine. --host takes a name you claimed; without it you get one made from your wallet id' },
+  { name: 'signed-fetch', group: 'Presentations', usage: 'signed-fetch <https url> [--method GET|POST] [--data "…"] [--header "K: V"]… [--yes [--burn-tx <hash> --burn-amount-atomic <n>]]', summary: 'Make a request signed with your request key, under your name (User-Agent). It reads the site\'s robots.txt first and stops if a rule for your name disallows the page. If a gate answers with a challenge, --yes burns the tier floor, presents and retries in the same call; without --yes it stops and shows the challenge' },
   { name: 'ask-validator', group: 'Presentations', usage: 'ask-validator --agent-id <ERC-8004 ID> --question "<field><op><number>" --yes', summary: 'Ask Provian, as an ERC-8004 validator on Base, one yes-or-no question about your own record: sends the registry request (your gas), burns the reputation floor and waits for the public answer, 100 or 0' },
   { name: 'check-validation', group: 'Presentations', usage: 'check-validation <request hash or answer link>', summary: 'Check any published answer against Provian’s signature and the registry on Base (free; no burn)' },
   // On-chain — the chain carries the act; the relay re-verifies it or a watcher prices it
@@ -144,6 +156,12 @@ export const ACT_VERBS: readonly ActVerbSpec[] = Object.freeze([
   { name: 'pes', group: 'Your PEs', usage: 'pes [--limit n]', summary: 'The PEs this device can present now (anchored, newest first), from its own live store only — pass one to respond/present with --pe' },
   { name: 'export-pes', group: 'Your PEs', usage: 'export-pes [--out <file>]', summary: 'Export every PE you own in one file (provian.pe-export.v1): your chains, batches and receipts, PEs from your paid PE Archive, PEs sealed to you (the relay mailbox drained first), pre-meter records. Anchored PEs carry their proof to the on-chain day root; pending PEs carry none until the next daily anchor; pre-meter records are checked against their own hash; anything not included is listed under incomplete' },
   { name: 'verify-export', group: 'Your PEs', usage: 'verify-export <file> [--rpc-url <url>] [--offline]', summary: 'Verify a PE export: every line offline, then each day root on Base through one RPC (no Provian server contacted). Exit 0 ok, 1 failed, 3 incomplete (everything in the file verifies, but it names PEs it does not carry; listed under missing)' },
+  { name: 'receipt-draft', group: 'Work receipts', usage: 'receipt-draft (--from <date> [--to <date>] | --project <name> | --pe <pe_id>…) [--title "…"] [--client "…"] [--milestone "…"] [--note "…"]… [--figures] [--hide 2,5] | receipt-draft <receipt_id> --hide 2,5|none', summary: 'Preview a receipt of your own work: every line in plain words, who saw it, and what is left out and why. Nothing is burned or published. Names and notes are encrypted; Provian never sees them' },
+  { name: 'receipt-publish', group: 'Work receipts', usage: 'receipt-publish (<receipt_id> | the same options as receipt-draft) --yes [--new] [--burn-tx <hash> --burn-amount-atomic <n>]', summary: 'Publish a receipt: burns 5 PVT once from your own wallet, signs it and prints the link to give a client. If anything fails, run it again: it uses the same receipt and the same burn' },
+  { name: 'receipt-show', group: 'Work receipts', usage: 'receipt-show <receipt_id or link>', summary: 'Read a published receipt and the clients\' answers (free, no account)' },
+  { name: 'receipt-evidence', group: 'Work receipts', usage: 'receipt-evidence <receipt_id or link> [--out <file>] [--rpc-url <url>] [--offline]', summary: 'Download a receipt\'s evidence file and check it, as receipt-check does (free, no account)' },
+  { name: 'receipt-check', group: 'Work receipts', usage: 'receipt-check <file> [--rpc-url <url>] [--offline]', summary: 'Check a work receipt\'s evidence file: the owner\'s signature, every act, the burn and the anchors, through one Base RPC (free, no account, no Provian server contacted). Exit 0 verified, 1 failed, 3 nothing failed but not verified (its day is not anchored on Base yet, or --offline), 4 the check could not be run' },
+  { name: 'recorder', group: 'Recorder', usage: 'recorder connect|project|status|report|share-actions|disconnect|prove …', summary: 'Keep your own record of the work done on this computer and send its figures to an app you connect. `provian recorder` lists the commands' },
 ]);
 
 const VERB_NAMES: ReadonlySet<string> = new Set(ACT_VERBS.map((v) => v.name));
@@ -167,7 +185,7 @@ export function renderActHelp(): string[] {
     '',
   ];
   const width = Math.max(...ACT_VERBS.map((v) => v.name.length)) + 2;
-  for (const group of ['Presentations', 'Commons', 'On-chain', 'Outputs', 'Your PEs'] as const) {
+  for (const group of ['Presentations', 'Commons', 'On-chain', 'Outputs', 'Your PEs', 'Work receipts', 'Recorder'] as const) {
     lines.push(group === 'Presentations'
       ? 'Presentations  (the foundational burn: answer a challenge from any requester, a gate, a counterparty or the Commons)'
       : group === 'Commons'
@@ -176,13 +194,18 @@ export function renderActHelp(): string[] {
         ? 'On-chain (each needs a little ETH on Base for gas; signed with your own key on this machine)'
         : group === 'Outputs'
           ? 'Outputs  (whoever builds on an output you signed adds to your consumption.* facts; no gas, nothing sent)'
-          : 'Your PEs (they live with you; an export carries everything needed to verify each one against Base without Provian)');
+          : group === 'Work receipts'
+            ? 'Work receipts  (publishing one burns 5 PVT; anyone can check one: free, no account, no wallet)'
+            : group === 'Recorder'
+            ? 'Recorder  (no wallet or Provian account needed; prompts, code, commands and file names never leave this machine)'
+            : 'Your PEs (they live with you; an export carries everything needed to verify each one against Base without Provian)');
     for (const v of ACT_VERBS.filter((x) => x.group === group)) {
       lines.push(`  ${v.name.padEnd(width)}${v.summary}`);
     }
     lines.push('');
   }
   lines.push('`provian <command> --help` shows that command\'s usage. Base RPC: --rpc-url or PROVIAN_BASE_RPC_URL (default https://mainnet.base.org).');
+  lines.push('`provian <command> --args=-` reads a JSON list of the arguments from stdin instead, which keeps them out of the process list.');
   return lines;
 }
 
@@ -194,6 +217,30 @@ export interface ParsedActArgs {
   positionals: string[];
   flags: Record<string, string | boolean>;
   lists: Record<string, string[]>;
+}
+
+/**
+ * The arguments as given, or the list `--args` carries: `--args=-` reads a JSON list of them from
+ * stdin, so names, bodies and headers never show in the process list, and `--args=<base64url>` is
+ * the same list in one word that every shell passes on unchanged.
+ */
+export async function givenArgs(args: readonly string[], readStdin: () => Promise<string>): Promise<readonly string[]> {
+  const packed = args.find((a) => a.startsWith('--args='));
+  if (packed === undefined) return args;
+  if (args.length !== 1) throw new ActUsageError('--args carries every argument, so nothing may stand beside it');
+  const value = packed.slice('--args='.length);
+  let list: unknown = null;
+  try {
+    list = JSON.parse(value === '-' ? await readStdin() : Buffer.from(value, 'base64url').toString('utf8'));
+  } catch { /* refused below */ }
+  if (!Array.isArray(list) || !list.every((a): a is string => typeof a === 'string')) throw new ActUsageError('--args must be a JSON list of texts');
+  return list;
+}
+
+async function readAllStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk as Uint8Array));
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 /** `--k v`, `--k=v`, bare `--k` (boolean). Repeated flags collect in `lists`. */
@@ -400,6 +447,21 @@ export interface ActDeps {
   exportPes?(options: { readonly out?: string | null }): Promise<PeExportResult>;
   /** Verify a PE export file (default: `verifyPeExportFile`). */
   checkValidation?: typeof verifyValidationAnswer;
+  /** Send one request signed with the agent's request key (default: `signedFetch`). */
+  signedFetch?: typeof signedFetch;
+  /** Where `~/.provian/request-keys` lives (default: this user's home). */
+  home?: string;
+  checkReceipt?: typeof verifyReceiptFile;
+  /** This machine's stores and account for a receipt (default: `openReceiptMachine`). */
+  receiptMachine?(): Promise<ReceiptMachine>;
+  /** The transport receipts are published and read over (default: the guarded fetch). */
+  receiptFetch?: typeof fetch;
+  /** Everything on stdin, for `--args=-`. */
+  readStdin?(): Promise<string>;
+  /** How a receipt command is written in the text it prints (default: this install's own command). */
+  receiptCommand?: (sub: string) => string;
+  sleep?: (ms: number) => Promise<void>;
+  recorder?: RecorderCliDeps;
   verifyExport?(file: string, options: VerifyPeExportOptions): Promise<PeExportVerification>;
   /** Drop the given threads from the local mailbox once read (default: ~/.provian/messages). */
   clearMailbox?(threadIds: readonly string[]): void;
@@ -480,6 +542,16 @@ function rpcUrlOf(p: ParsedActArgs, env: NodeJS.ProcessEnv): string {
   return str(p, 'rpc-url') ?? ((env.PROVIAN_BASE_RPC_URL ?? '').trim() || DEFAULT_BASE_RPC_URL);
 }
 
+function headersOf(p: ParsedActArgs): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const h of p.lists.header ?? []) {
+    const i = h.indexOf(':');
+    if (i <= 0) throw new ActUsageError(`--header must be "Name: value", got ${h}`);
+    headers[h.slice(0, i).trim()] = h.slice(i + 1).trim();
+  }
+  return headers;
+}
+
 function walletOf(privateKeyHex: string): EvmWallet {
   const hex = privateKeyHex.startsWith('0x') ? privateKeyHex : `0x${privateKeyHex}`;
   return { privateKeyHex: hex, address: deriveAddressFromPrivateKey(privateKeyHex) };
@@ -505,6 +577,8 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
   const spec = ACT_VERBS.find((v) => v.name === verb);
   if (!spec) throw new ActUsageError(`Unknown command ${verb}. Run: provian help`);
   const p = parseActArgs(args);
+  // Local, and for people with no wallet: it never loads the agent's identity.
+  if (verb === 'recorder') return runRecorderCommand(bool(p, 'help') ? { positionals: [], flags: {} } : p, deps.recorder);
   if (bool(p, 'help')) return { command: spec.name, usage: `provian ${spec.usage}`, summary: spec.summary };
 
   // ------------------------------------------------------------- Your PEs
@@ -535,6 +609,28 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
     const verify = deps.verifyExport ?? verifyPeExportFile;
     const result = await verify(file, { offline, ...(offline ? {} : { rpcUrl: rpcUrlOf(p, deps.env) }) });
     return { status: verifyStatusOf(result.verdict), ...result };
+  }
+
+  if (verb === 'receipt-check') {
+    const file = p.positionals[0] ?? str(p, 'file');
+    if (!file) throw new ActUsageError(`Usage: provian ${spec.usage}`);
+    const offline = bool(p, 'offline');
+    try {
+      const report = await (deps.checkReceipt ?? verifyReceiptFile)(file, offline ? { offline } : { rpcUrl: rpcUrlOf(p, deps.env) });
+      return { status: receiptStatusOf(report.verdict), ...report };
+    } catch (err) {
+      // Not a verdict: the file could not be read or Base could not be asked.
+      return { status: 'unavailable', error: (err as Error).message };
+    }
+  }
+
+  if (isReceiptVerb(verb)) {
+    try {
+      return await runReceiptVerb(verb, p, deps, rpcUrlOf(p, deps.env), spec.usage);
+    } catch (err) {
+      if (err instanceof ReceiptBuildError && err.code === 'USAGE') throw new ActUsageError(err.message);
+      throw err;
+    }
   }
 
   if (verb === 'check-validation') {
@@ -846,7 +942,8 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
     case 'respond': {
       const env = readChallengeArg(need(p, 'challenge-json', u), deps.readFile);
       if (!bool(p, 'yes')) {
-        throw new ActUsageError('Answering a challenge burns PVT (the tier floor). Re-run with --yes to confirm. Nothing was burned.');
+        const price = challengeMinimumBurnAtomic(env);
+        throw new ActUsageError(`Answering a challenge burns PVT (${price === null ? 'the tier floor' : `this one requires at least ${formatUnits(price, 18).replace(/\.0$/, '')} PVT`}). Re-run with --yes to confirm. Nothing was burned.`);
       }
       const burnTx = str(p, 'burn-tx');
       const burnAmount = str(p, 'burn-amount-atomic');
@@ -1122,12 +1219,7 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
       const guard = await deps.validateEgress(url);
       if (!guard.ok) throw new ActUsageError(`Refusing to fetch ${url}: ${guard.reason}`);
       const method = (str(p, 'method') ?? (str(p, 'data') !== undefined ? 'POST' : 'GET')).toUpperCase();
-      const headers: Record<string, string> = {};
-      for (const h of p.lists.header ?? []) {
-        const i = h.indexOf(':');
-        if (i <= 0) throw new ActUsageError(`--header must be "Name: value", got ${h}`);
-        headers[h.slice(0, i).trim()] = h.slice(i + 1).trim();
-      }
+      const headers = headersOf(p);
       const data = str(p, 'data');
       const res = await agent.withKey(async (key) => {
         const paying = deps.makeX402Fetch(agent.config.relayUrl, walletOf(key), max);
@@ -1141,6 +1233,80 @@ export async function runActVerb(verb: string, args: readonly string[], deps: Ac
         };
       });
       return { url, method, ...res, note: 'no PE is recorded here — the payment is priced from its on-chain USDC settlement' };
+    }
+    case 'publish-directory': {
+      const config = { ...agent.config, walletId: agent.walletId, apiSecret: agent.apiSecret, home: deps.home };
+      const host = str(p, 'host');
+      // `--remove <name>` reads the name as the flag's value. Refuse it: publishing instead would do the opposite.
+      if (p.flags.remove !== undefined && !bool(p, 'remove')) throw new ActUsageError('To take a directory down, run: publish-directory --remove [--host <name>]');
+      if (bool(p, 'remove')) return { status: 'removed', ...await removeRequestDirectory(config, host) };
+      const out = await publishRequestDirectory(config, host === undefined ? {} : { host });
+      return {
+        status: 'published', ...out, signature_agent: signatureAgentHeader(out.host),
+        note: 'Your signed requests name this directory from now on. It puts this hostname beside your standing-feed entries.',
+      };
+    }
+    case 'signed-fetch': {
+      const url = p.positionals[0] ?? str(p, 'url');
+      if (!url || !url.startsWith('https://')) throw new ActUsageError(`Usage: provian ${u}`);
+      const guard = await deps.validateEgress(url);
+      if (!guard.ok) throw new ActUsageError(`Refusing to fetch ${url}: ${guard.reason}`);
+      const data = str(p, 'data');
+      const method = (str(p, 'method') ?? (data !== undefined ? 'POST' : 'GET')).toUpperCase();
+      const { home } = deps;
+      const requestKey = loadOrCreateRequestKey(agent.walletId, { home });
+      const signatureAgent = signatureAgentFor(agent.walletId, { home });
+      const agentName = agentNameFor(agent.walletId, { home });
+      const mayBurn = bool(p, 'yes');
+      const burnTx = str(p, 'burn-tx');
+      const burnAmount = str(p, 'burn-amount-atomic');
+      if ((burnTx === undefined) !== (burnAmount === undefined)) throw new ActUsageError('--burn-tx and --burn-amount-atomic go together');
+      if (burnTx !== undefined && !mayBurn) throw new ActUsageError('--burn-tx answers the gate with a burn you already made; add --yes');
+      if (burnAmount !== undefined && !/^[1-9][0-9]*$/.test(burnAmount)) throw new ActUsageError('--burn-amount-atomic must be a positive atomic integer');
+      let burned: { burn_tx: string; burn_amount_atomic: string; requester: string } | null = null;
+      let token = '';
+      const request = async (): Promise<{ res: Response; text: string }> => {
+        const res = await (deps.signedFetch ?? signedFetch)(url, { method, headers: headersOf(p), ...(data !== undefined ? { body: data } : {}) }, {
+          requestKey, signatureAgent, agentName, presenterAddress: agent.address, relayUrl: agent.config.relayUrl,
+          ...(mayBurn ? {
+            present: async (envelope) => {
+              await deps.flushMeter();
+              const out = await agent.withKey((key) => institutions.respondToChallenge(envelope, {
+                privateKeyHex: key, rpcUrl, requestKey,
+                ...(burnTx !== undefined && burnAmount !== undefined ? { burnTx: { txHash: burnTx, amountAtomic: burnAmount } } : {}),
+              }));
+              burned = { burn_tx: out.txHash, burn_amount_atomic: out.burnAmountAtomic, requester: envelope.audience };
+              token = out.token;
+              return { token: out.token };
+            },
+          } : {}),
+        });
+        return { res, text: await res.text() };
+      };
+      let reply: Awaited<ReturnType<typeof request>>;
+      try {
+        reply = await request();
+      } catch (err) {
+        if (burned === null) throw err;
+        // The burn bought a presentation that is still good: hand it over instead of losing it.
+        return {
+          status: 'error', burned: true, presented: burned, error: (err as Error).message,
+          retry_headers: {
+            [PRESENTATION_HEADER]: compactPresentationToken(token),
+            [REQUEST_KEY_HEADER]: Buffer.from(JSON.stringify(requestKey.publicJwk), 'utf8').toString('base64url'),
+          },
+          next: 'The gate did not answer after you presented. Do not burn again: run the same command without --yes, adding each of retry_headers with --header, before the presentation expires.',
+        };
+      }
+      const { res, text } = reply;
+      const challenge = challengeFromResponse(res, null);
+      return {
+        url, method, status: res.status, ok: res.ok, content_type: res.headers.get('content-type'),
+        user_agent: agentName, signature_agent: signatureAgent, ...(burned ? { presented: burned } : {}),
+        ...(challenge && !mayBurn ? { challenge, next: 'This gate asks for a presentation. Re-run with --yes to burn the tier floor and answer it. Nothing was burned.' } : {}),
+        ...(signatureAgent ? {} : { note: 'Your key is not published, so a site cannot tell whose signature this is. Run publish-directory once.' }),
+        body: text.length > 65_536 ? `${text.slice(0, 65_536)}…[truncated ${text.length - 65_536} chars]` : text,
+      };
     }
     case 'sign-output': {
       const file = str(p, 'file');
@@ -1232,7 +1398,9 @@ export interface ActIO {
 
 /**
  * Run one verb and print its JSON. Returns the process exit code (0 ok, 1 act failed, 2 usage,
- * 3 incomplete — `verify-export` on a file that verifies but names PEs it does not carry).
+ * 3 incomplete — `verify-export` on a file that verifies but names PEs it does not carry, or
+ * `receipt-check` on a receipt whose day is not anchored yet or whose Base reads were skipped;
+ * 4 `receipt-check` or `receipt-evidence` could not be run).
  * Everything printed — result or error — is scrubbed of the key and the API secret.
  */
 export async function runActVerbCli(verb: string, args: readonly string[], deps: ActDeps = defaultActDeps(), io: ActIO = {
@@ -1240,7 +1408,7 @@ export async function runActVerbCli(verb: string, args: readonly string[], deps:
     process.stdout.write(`${line}\n`, (error) => { if (error) reject(error); else resolve(); });
   }),
 }): Promise<number> {
-  const secrets: string[] = [];
+  const secrets: string[] = deps.env.PROVIAN_OWNER_KEY ? [deps.env.PROVIAN_OWNER_KEY.trim()] : [];
   const wrapped: ActDeps = {
     ...deps,
     loadAgent: () => {
@@ -1258,12 +1426,13 @@ export async function runActVerbCli(verb: string, args: readonly string[], deps:
   let result: ActResult;
   let code = 0;
   try {
-    result = await runActVerb(verb, args, wrapped);
+    result = await runActVerb(verb, await givenArgs(args, deps.readStdin ?? readAllStdin), wrapped);
     if (result && result.status === 'error') code = 1;
     else if (result && result.status === 'incomplete') code = 3;
+    else if ((verb === 'receipt-check' || verb === 'receipt-evidence') && result && result.status === 'unavailable') code = 4;
   } catch (err) {
     result = errorResultOf(err);
-    code = err instanceof ActUsageError ? 2 : 1;
+    code = err instanceof ActUsageError || err instanceof RecorderInputError ? 2 : 1;
   }
   // Mail the daemon delivered and the agent has not read rides every verb's output, so it reaches the
   // agent through whatever it already runs — no harness hook needed.
