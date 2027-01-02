@@ -8,6 +8,7 @@ import { RecorderConnections, type RecorderNet } from './connections';
 import { recorderConfigured, recorderDir } from './home';
 import { noteProof } from './proof';
 import { ProjectStore } from './projects';
+import { SaveWatcher } from './save-watcher';
 import { SessionActivity } from './session-activity';
 
 export const REPORT_INTERVAL_MS = 5 * 60_000;
@@ -43,6 +44,7 @@ export function createRecorder(opts: {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? ((line: string) => console.log(line));
   const ledger = new ActivityLedger(dir, now), projects = new ProjectStore(dir, now);
+  const saves = new SaveWatcher(dir, projects, ledger, now);
   const connections = new RecorderConnections({ dir, now, ledger, projects, ...(opts.net ? { net: opts.net } : {}) });
   let setUp = { at: -Infinity, on: false };
   // A person can set the recorder up while the observer runs.
@@ -61,13 +63,14 @@ export function createRecorder(opts: {
   });
   const waiting = new Map<string, { until: number; wait: number }>();
   let timer: NodeJS.Timeout | null = null, running = false;
-  const sendDue = async (): Promise<void> => {
+  const sendDue = async (only?: string): Promise<void> => {
+    saves.refresh();
     if (running) return;
     running = true;
     try {
       // Inside the try: noting that proof is on writes a file, and a folder that can't be written must not stop the observer.
       if (!enabled()) return;
-      for (const app of connections.apps()) {
+      for (const app of only ? [only] : connections.apps()) {
         const w = waiting.get(app);
         if (w && now() < w.until) continue;
         const r = await inTurn(() => connections.send(app));
@@ -93,15 +96,23 @@ export function createRecorder(opts: {
   const sendStatus = async (): Promise<void> => {
     try { if (enabled()) await Promise.all(connections.apps().map(tell)); } catch (err) { log(`[observer] recorder: status: ${(err as Error).message}`); }
   };
-  const turn = (): void => { void sendStatus(); void sendDue(); };
+  let stopped = false;
+  const turn = (): void => {
+    void sendStatus();
+    void sendDue().then(async () => {
+      if (stopped || !enabled()) return;
+      await connections.runSearches(() => stopped, sendDue);
+    }).catch(() => log('[observer] recorder: could not finish looking for earlier work. Will try again.'));
+  };
   return {
     activity, sendDue, sendStatus,
     start: () => {
       if (timer) return;
+      stopped = false;
       turn();
       timer = setInterval(turn, REPORT_INTERVAL_MS);
       timer.unref();
     },
-    stop: () => { if (timer) clearInterval(timer); timer = null; },
+    stop: () => { stopped = true; saves.close(); if (timer) clearInterval(timer); timer = null; },
   };
 }

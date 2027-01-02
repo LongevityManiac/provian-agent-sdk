@@ -1,3 +1,15 @@
+## 1.36.0
+
+With your permission the recorder can find earlier AI work in your project folders, including worktrees and chats in the Grok Build app. It sends up to a year of daily figures separately to the app you chose. Found work stays out of the activity ledger, Provenance Envelopes and receipt measures.
+
+When an app pauses reports with HTTP 402 and `{"error":"ended"}`, the recorder keeps the days, tries once an hour and shows the pause in `recorder status`.
+
+## 1.35.0
+
+The recorder now reads each chat in the Grok Build app with its folder and counts the time from the first message through the last step.
+
+The recorder estimates hands-on coding time from saves in project folders and their worktrees. It leaves out time near AI sessions. `recorder status` shows the two figures separately and lists projects it cannot watch. Apps can ask for `hands_on_ms` in their recorder document. The figure stays out of receipts and never goes to the relay.
+
 ## 1.34.5
 
 Updates the bundled `ws` to 8.23.4, which fixes four security advisories. Nothing else changes.

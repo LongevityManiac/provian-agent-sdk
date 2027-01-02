@@ -16,6 +16,7 @@ import path from 'path';
 import { aiToolsForStore } from '../observer/ai-tools';
 import { modelIdOrNull } from '../observer/model-usage';
 import { DIRECTED_WINDOW_MS, rowId, type ActivityLedger, type NewRow } from './activity-ledger';
+import { GrokActivity, type DesktopRecord } from './grok-activity';
 import { SeenCalls } from './calls';
 import { codexOwnFrom, codexUsageBefore, runningTotal } from './codex-file';
 import { modelLabel, toolLabel } from './labels';
@@ -67,6 +68,8 @@ export interface SessionRecord {
   readonly calls: readonly { readonly id: string | null; readonly name: string }[];
   /** Read before a restart too: it only says which session this is. */
   readonly again: boolean;
+  /** A reader starting at byte zero already has the header and the end of a copied prefix. */
+  readonly history?: { meta: unknown; ownFrom: number; usage: { byId: boolean; total: string | null } };
 }
 
 type Obj = Record<string, unknown>;
@@ -185,6 +188,7 @@ export class SessionActivity {
   private wrote: Map<string, number[]> | null = null;
   private readonly pending = new Map<string, PendingCall>();
   private rows: NewRow[] = [];
+  private readonly grok = new GrokActivity();
   private actions: ActionRow[] = [];
   private seenCalls: SeenCalls | null = null;
   /** How each session reader's latest pass went, and when. */
@@ -193,8 +197,8 @@ export class SessionActivity {
   private stretch: { since: number; last: number } | null = null;
 
   constructor(private readonly deps: {
-    readonly ledger: ActivityLedger;
-    readonly projects: ProjectStore;
+    readonly ledger: Pick<ActivityLedger, 'dir' | 'append' | 'recentMessages'>;
+    readonly projects: Pick<ProjectStore, 'match'>;
     /** Whether the recorder is set up here. Until it is, nothing is kept. */
     readonly enabled: () => boolean;
     /** Whether any app may see actions. Until one may, no action is kept. */
@@ -214,12 +218,13 @@ export class SessionActivity {
     if (id) {
       made = { tool: toolNameOf(id), session: r.source, cwd: null, model: null, person: false, usage: null, fork: null, ownFrom: 0, looked: 0, cached: new Map(), placeholder: null };
       if (id === 'codex') {
-        const meta = r.file ? firstRecord(r.file) : null;
+        const meta = r.history ? r.history.meta : r.file ? firstRecord(r.file) : null;
         const p = isObj(meta) && meta.type === 'session_meta' && isObj(meta.payload) ? meta.payload : {};
         made.session = str(p.session_id) ?? str(p.id) ?? r.source;
         made.cwd = str(p.cwd);
         made.person = typeof p.source === 'string' && CODEX_PERSON_SOURCES.has(p.source);
-        if (r.file && str(p.id) && (str(p.forked_from_id) || typeof p.subagent_history_start_ordinal === 'number')) { made.fork = p.id as string; made.ownFrom = Infinity; }
+        if (r.history) { made.ownFrom = r.history.ownFrom; made.usage = r.history.usage; }
+        else if (r.file && str(p.id) && (str(p.forked_from_id) || typeof p.subagent_history_start_ordinal === 'number')) { made.fork = p.id as string; made.ownFrom = Infinity; }
       }
       // Grok Build's terminal tool keeps a session under its folder's encoded path.
       if (id === 'grok' && r.file) {
@@ -272,11 +277,21 @@ export class SessionActivity {
       this.noteMessage(row.s, r.at);
     }
     if (this.pending.size) for (const { id, result } of toolResultsOf(rec)) this.settle(id, result);
-    if (r.calls.length && this.deps.wantsActions?.()) for (const c of r.calls) {
+    this.calls(src.tool, rec, r.at, r.calls);
+  }
+
+  /** The desktop app's chat identity and folder never enter the provider source map. */
+  desktop(input: DesktopRecord): void {
+    if (!this.deps.enabled()) return;
+    this.grok.record(input, this.now(), (at, calls) => this.calls('grok-build', {}, at, calls));
+  }
+
+  private calls(agent: string, rec: Obj, at: number, calls: SessionRecord['calls']): void {
+    if (calls.length && this.deps.wantsActions?.()) for (const c of calls) {
       // A session that was forked holds its parent's calls again.
       if (c.id && !(this.seenCalls ??= new SeenCalls(path.dirname(this.deps.ledger.dir))).add(c.id)) continue;
       const name = calledTool(rec, c.name);
-      const call: PendingCall = { at: r.at, type: actionTypeOf(name), tool: toolLabel(name), agent: src.tool };
+      const call: PendingCall = { at, type: actionTypeOf(name), tool: toolLabel(name), agent };
       if (c.id) this.pending.set(c.id, call); else this.act(call, 'unknown');
     }
   }
@@ -362,7 +377,9 @@ export class SessionActivity {
   }
 
   /** Write what was read, or throw. Called before the reader saves its place, so a crash repeats rows (which are recognized) and never loses them. */
-  flush(all = false): void {
+  flush(all = false, midPass = false): void {
+    // A pass can save many individual acts. Consult the two chat indexes together once at its end.
+    if (!midPass) this.grok.flush(this.rows, this.deps.projects, this.now(), all);
     // Rows that could not be written are kept for the next try.
     if (this.rows.length > ROWS_HELD_MAX) this.rows = this.rows.slice(-ROWS_HELD_MAX);
     if (this.rows.length) { this.deps.ledger.append(this.rows); this.rows = []; }
